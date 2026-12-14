@@ -74,6 +74,35 @@ fn thread_properties(body: &Value) -> Value {
     Value::Object(merged)
 }
 
+/// A thread id as Teams writes it: `19:...@thread.v2`, `19:...@thread.tacv2`, `19:...@thread.skype`.
+fn is_thread_id(text: &str) -> bool {
+    text.starts_with("19:") && text.contains("@thread")
+}
+
+/// The thread of the meeting that is live. In a meeting chat that is the chat itself. A channel
+/// meeting runs in a thread of its own, and the live state on the channel names it in
+/// `conversationId` (or inside `conversationUrl`); joining the channel's own thread instead starts
+/// a new meeting there.
+fn meeting_thread(state: &Value, owner_thread_id: &str) -> String {
+    let named = property_text(state, "conversationId").filter(|id| is_thread_id(id));
+    let from_url = || {
+        let url = property_text(state, "conversationUrl")?;
+        let decoded = url
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%40", "@");
+        let start = decoded.find("19:")?;
+        let id: String = decoded[start..]
+            .chars()
+            .take_while(|c| !matches!(c, '/' | '?' | '&' | '#' | '"'))
+            .collect();
+        is_thread_id(&id).then_some(id)
+    };
+    named
+        .or_else(from_url)
+        .unwrap_or_else(|| owner_thread_id.to_owned())
+}
+
 pub fn live_meeting(thread_id: &str, properties: &Value, now_unix: i64) -> Option<LiveMeeting> {
     let meeting = properties.get(MEETING_PROPERTY).and_then(as_object);
     let entries = properties.as_object()?;
@@ -90,7 +119,7 @@ pub fn live_meeting(thread_id: &str, properties: &Value, now_unix: i64) -> Optio
             let info = &state["meetingInfo"];
             let fallback = meeting.as_ref();
             Some(LiveMeeting {
-                thread_id: thread_id.to_owned(),
+                thread_id: meeting_thread(&state, thread_id),
                 conversation_url: property_text(&state, "conversationUrl"),
                 expiration,
                 organizer_id: property_text(info, "organizerId")
@@ -149,6 +178,37 @@ mod tests {
         assert_eq!(target.thread_id, "19:m@thread.v2");
         assert_eq!(target.tenant_id, "tenant-1");
         assert_eq!(target.meeting_data.unwrap()["meetingCode"], "123");
+    }
+
+    #[test]
+    fn a_channel_card_joins_the_live_meeting_thread_not_the_channel() {
+        let channel = "19:abc@thread.tacv2";
+        let meeting_thread = "19:meeting_ZGY2@thread.v2";
+        let state = json!({
+            "conversationUrl": format!("https://x.example/v1/threads/{meeting_thread}"),
+            "conversationId": meeting_thread,
+            "status": "Active",
+            "expiration": NOW + 600,
+            "meetingInfo": {"organizerId": "org-1", "tenantId": "tenant-1"},
+        });
+        let properties = json!({"awareness_conversationLiveState:0": state.to_string()});
+        let meeting = live_meeting(channel, &properties, NOW).unwrap();
+        assert_eq!(meeting.thread_id, meeting_thread);
+        assert_eq!(meeting.target().unwrap().thread_id, meeting_thread);
+    }
+
+    #[test]
+    fn the_thread_comes_from_the_url_when_the_id_is_not_one() {
+        let state = json!({
+            "conversationUrl": "https://x.example/v1/threads/19%3Ameeting_ZGY2%40thread.v2?x=1",
+            "conversationId": "1",
+            "status": "Active",
+            "expiration": NOW + 600,
+            "meetingInfo": {"organizerId": "o", "tenantId": "t"},
+        });
+        let properties = json!({"awareness_conversationLiveState:0": state.to_string()});
+        let meeting = live_meeting("19:abc@thread.tacv2", &properties, NOW).unwrap();
+        assert_eq!(meeting.thread_id, "19:meeting_ZGY2@thread.v2");
     }
 
     #[test]
